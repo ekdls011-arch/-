@@ -67,7 +67,7 @@ function addMonths(d, m) {
 function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []) {
   const hire = new Date(hireDateStr + "T00:00:00");
   const hireYear = hire.getFullYear();
-  if (year < hireYear || hire > asOf) return { accrued: 0, basis: "입사 전" };
+  if (year < hireYear || hire > asOf) return { accrued: 0, carry: 0, basis: "입사 전" };
 
   if (year === hireYear) {
     const { totalMonths } = tenure(hire, asOf);
@@ -75,6 +75,7 @@ function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []
     const skipped = Math.min(11, totalMonths) - accrued;
     return {
       accrued,
+      carry: 0,
       basis: `입사 연도 · 월차 ${accrued}일 (${Math.min(11, totalMonths)}개월 중 만근 ${accrued}개월${skipped > 0 ? `, 미만근 ${skipped}개월 제외` : ""})`,
     };
   }
@@ -100,6 +101,7 @@ function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []
     );
     return {
       accrued: prorated + monthly + carry,
+      carry,
       basis: `비례연차 ${prorated}일 (입사일~전년 말 ${days}일 ÷ 365 × 15, 올림) + 월차 ${monthly}일${carryNote}`,
     };
   }
@@ -111,6 +113,7 @@ function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []
   });
   return {
     accrued: tableDays + carry,
+    carry,
     basis: `${year}년 회계연도 · 입사 ${n}년차 (표 기준 ${tableDays}일)${carryNote}`,
   };
 }
@@ -230,6 +233,64 @@ function calcAttendance(hireDateStr, prevYear, prevLogs, prevAccrued, scheduledD
   return { rate, absentDays, sched, prevYear, below: rate < 0.8 };
 }
 
+// 근속년수(완료 연수)에 해당하는 연차일수 (표 조회)
+function tableDaysFor(n) {
+  let d = 0;
+  TENURE_TABLE.forEach(([minYears, v]) => {
+    if (n >= minYears) d = v;
+  });
+  return d;
+}
+
+// 퇴사 정산 확인
+//  - 입사일 기준: 퇴사 연도에 새로 발생한 월차 + 그해에 지난 입사 기념일(1주년, 2주년…)마다 근속년수표 일수
+//  - 앱 부여(회계연도 기준): 퇴사 연도에 앱이 부여한 일수 (지난해 이월 월차는 제외)
+//  - 지난 연도분은 연말에 소멸한 것으로 보고 비교하지 않음
+//  - 차이 = 입사일 기준 − 앱 부여. 양수면 앱이 덜 준 연차(부족), 0 이하면 부족 없음
+//  ※ 근속 1년이 지난 뒤 그해 12월 31일 전에 퇴사하면, 입사일 기준 1주년 연차(15일)와 앱이 준 비례연차의 차이만큼 부족이 생김
+function calcSettlement(hireDateStr, leaveDateStr, logs, missed = []) {
+  const hire = new Date(hireDateStr + "T00:00:00");
+  const leave = new Date(leaveDateStr + "T00:00:00");
+  if (isNaN(hire) || isNaN(leave) || leave < hire) return null;
+
+  const hireYear = hire.getFullYear();
+  const leaveYear = leave.getFullYear();
+
+  // 입사일 기준 — 퇴사 연도(1.1~퇴사일)에 새로 발생한 연차만 (지난 연도분은 연말에 소멸한 것으로 봄)
+  const { years: doneYears, totalMonths } = tenure(hire, leave);
+  const monthsBefore =
+    leaveYear > hireYear ? tenure(hire, new Date(leaveYear - 1, 11, 31)).totalMonths : 0;
+  const monthly = Math.max(0, monthlyEarned(totalMonths, missed) - monthlyEarned(monthsBefore, missed));
+  const anniv = [];
+  for (let k = 1; k <= doneYears; k++) {
+    const date = addMonths(hire, k * 12);
+    if (date.getFullYear() === leaveYear) anniv.push({ k, date, days: tableDaysFor(k) });
+  }
+  const annivTotal = monthly + anniv.reduce((s, a) => s + a.days, 0);
+
+  // 앱 부여 — 퇴사 연도분 (이월 월차는 지난해 발생분이라 제외)
+  const rApp = calcAccrued(hireDateStr, leaveYear, leave, 0, missed);
+  const appYears = [{ year: leaveYear, days: Math.round((rApp.accrued - rApp.carry) * 100) / 100 }];
+  const appTotal = appYears[0].days;
+  const diff = Math.round((annivTotal - appTotal) * 100) / 100;
+
+  // 퇴사 연도 현재 잔여 (앱 기준)
+  const prevUsed = usedHours(logsInYear(logs, leaveYear - 1));
+  const cur = calcAccrued(hireDateStr, leaveYear, leave, prevUsed, missed);
+  const curLogs = logsInYear(logs, leaveYear).filter((l) => (l.date || "") <= leaveDateStr);
+  const usedDays = usedHours(curLogs) / HOURS_PER_DAY;
+  const remaining = Math.max(cur.accrued - usedDays, 0);
+
+  // 퇴사 달까지 6시간(1일)이 안 채워져 공제되지 않고 남은 결근 시간
+  const abs = calcAbsence(logsInYear(logs, leaveYear), cur.accrued, leaveDateStr.slice(0, 7));
+
+  return {
+    monthly, anniv, annivTotal, appYears, appTotal,
+    shortfall: Math.max(diff, 0), surplus: Math.max(-diff, 0),
+    leaveYear, remaining, usedDays, carryAbsenceHours: abs.carryOut,
+  };
+}
+
 const seedWorkers = () => {
   const today = new Date();
   const y = today.getFullYear();
@@ -287,12 +348,15 @@ export default function LeaveLedger() {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [sharedMode, setSharedMode] = useState(false);
   const [showShareConfirm, setShowShareConfirm] = useState(false);
+  const [showSettle, setShowSettle] = useState(false);
+  const [settleDate, setSettleDate] = useState(() => toISO(new Date()));
 
   const today = useMemo(() => new Date(), []);
 
   useEffect(() => {
     setEditingWorker(false);
     setConfirmDeleteWorker(false);
+    setShowSettle(false);
   }, [selectedId]);
 
   // 초기 로드
@@ -456,6 +520,10 @@ export default function LeaveLedger() {
     }
     return arr;
   })();
+  const settlement =
+    selected && showSettle && settleDate
+      ? calcSettlement(selected.hireDate, settleDate, logs?.[selected.id], selected.missedMonths)
+      : null;
   const selectedOther = selected
     ? ["paidSick", "unpaidSick", "official"]
         .map((k) => ({ k, h: sumByType(selectedYearLogs, k) }))
@@ -943,6 +1011,108 @@ export default function LeaveLedger() {
                 </div>
               )}
 
+              <div style={{ marginTop: 14 }}>
+                <button
+                  style={styles.smallActionBtn}
+                  onClick={() => setShowSettle(!showSettle)}
+                >
+                  {showSettle ? "퇴사 정산 확인 닫기" : "퇴사 정산 확인"}
+                </button>
+              </div>
+
+              {showSettle && (
+                <div style={styles.monthBox}>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>퇴사 정산 확인 (입사일 기준과 비교)</div>
+                  <Field label="퇴사일">
+                    <input
+                      type="date"
+                      style={styles.input}
+                      value={settleDate}
+                      onChange={(e) => setSettleDate(e.target.value)}
+                    />
+                  </Field>
+
+                  {!settlement && (
+                    <div style={{ color: "var(--ink-soft)", marginTop: 8 }}>
+                      퇴사일은 입사일({selected.hireDate}) 이후로 입력해 주세요.
+                    </div>
+                  )}
+
+                  {settlement && (
+                    <>
+                      <div style={styles.settleHead}>입사일 기준 {settlement.leaveYear}년 발생 연차</div>
+                      <div style={styles.settleLine}>
+                        <span>{settlement.leaveYear}년 발생 월차 (1년 미만 기간)</span>
+                        <span>{settlement.monthly}일</span>
+                      </div>
+                      {settlement.anniv.map((a) => (
+                        <div key={a.k} style={styles.settleLine}>
+                          <span>{a.k}주년 ({fmtDate(a.date)})</span>
+                          <span>{a.days}일</span>
+                        </div>
+                      ))}
+                      <div style={styles.settleSum}>
+                        <span>합계</span>
+                        <span>{settlement.annivTotal}일</span>
+                      </div>
+
+                      <div style={styles.settleHead}>앱이 {settlement.leaveYear}년에 부여한 연차 (회계연도 기준)</div>
+                      {settlement.appYears.map((a) => (
+                        <div key={a.year} style={styles.settleLine}>
+                          <span>{a.year}년</span>
+                          <span>{fmtDays(a.days)}</span>
+                        </div>
+                      ))}
+                      <div style={styles.settleSum}>
+                        <span>합계 (지난해 이월 월차 제외)</span>
+                        <span>{fmtDays(settlement.appTotal)}</span>
+                      </div>
+
+                      <div style={settlement.shortfall > 0 ? styles.absBox : styles.attBox}>
+                        {settlement.shortfall > 0 ? (
+                          <>
+                            <div style={{ fontWeight: 600 }}>
+                              입사일 기준보다 {fmtDays(settlement.shortfall)} 부족해요
+                            </div>
+                            <div>
+                              근속 1년이 지난 뒤 그해 12월 31일 전에 퇴사해서, 입사일 기준 연차는 이미 생겼지만 앱은 아직 비례연차만 부여한 상태예요.
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div style={{ fontWeight: 600 }}>부족한 연차가 없어요</div>
+                            <div>
+                              앱이 부여한 연차가 입사일 기준과 같거나 더 많아요
+                              {settlement.surplus > 0 ? ` (앱이 ${fmtDays(settlement.surplus)} 더 부여).` : "."}
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      <div style={styles.settleHead}>{settlement.leaveYear}년 잔여 (퇴사일 기준)</div>
+                      <div style={styles.settleLine}>
+                        <span>앱 기준 잔여 (사용 {fmtDays(settlement.usedDays)})</span>
+                        <span>{fmtDays(settlement.remaining)}</span>
+                      </div>
+                      <div style={styles.settleLine}>
+                        <span>부족분 더하면 (입사일 기준 잔여)</span>
+                        <span style={{ fontWeight: 700 }}>{fmtDays(settlement.remaining + settlement.shortfall)}</span>
+                      </div>
+
+                      {settlement.carryAbsenceHours > 0 && (
+                        <div style={{ ...styles.attBox, marginTop: 10 }}>
+                          결근 공제에서 6시간(1일)이 안 채워져 이월된 {settlement.carryAbsenceHours}시간이 남아 있어요. 마지막 급여 정산 때 어떻게 처리할지 확인하세요.
+                        </div>
+                      )}
+
+                      <div style={styles.settleNote}>
+                        * 지난 연도에 생긴 차이는 연말에 소멸한 것으로 보고 비교하지 않았어요. 부족분과 잔여 연차의 수당 지급 여부는 사용촉진 이행 여부, 근로계약·취업규칙에 따라 달라질 수 있어요. 사용촉진은 이미 부여된 연차가 대상이라 아직 부여되지 않은 부족분은 해당이 안 될 수 있으니, 노무사 등에게 확인하세요.
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 18, marginBottom: 6 }}>
                 <div style={styles.cardTitleSmall}>사용 내역 ({year}년)</div>
                 <button style={styles.addBtnSmall} onClick={() => setShowAddLog(true)}>
@@ -1373,6 +1543,16 @@ const styles = {
     fontSize: 11.5, padding: "4px 10px", borderRadius: 12, cursor: "pointer",
     border: "1px solid #E3C7C0", background: "#F3E4E1", color: "#7A3529", fontFamily: "var(--font-body)", fontWeight: 600,
   },
+  settleHead: { marginTop: 12, marginBottom: 2, fontWeight: 600, fontSize: 12.5 },
+  settleLine: {
+    display: "flex", justifyContent: "space-between", gap: 8,
+    padding: "3px 0", fontSize: 12.5, borderTop: "1px solid var(--line)",
+  },
+  settleSum: {
+    display: "flex", justifyContent: "space-between", gap: 8,
+    padding: "4px 0", fontSize: 12.5, fontWeight: 700, borderTop: "1px solid var(--ink-soft)",
+  },
+  settleNote: { marginTop: 10, fontSize: 11, color: "var(--ink-soft)", lineHeight: 1.55 },
   typeTag: {
     marginLeft: 6, fontSize: 10.5, padding: "1px 6px", borderRadius: 10, fontWeight: 600,
     background: "#E3ECF7", color: "#2C5C86", fontFamily: "var(--font-body)",
