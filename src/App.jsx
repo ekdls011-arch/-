@@ -15,6 +15,9 @@ import {
 const STORAGE_KEY = "leave-ledger-data";
 const DEFAULT_SETTINGS = { scheduledDays: 245 }; // 연간 소정근로일수 기본값 (화면 하단 '설정'에서 변경)
 const HOURS_PER_DAY = 6; // 1일 = 6시간 기준 환산 (이 기관 근로자 기준)
+const STAFF_HOURS_PER_DAY = 8; // 소속이 '종사자'인 경우 1일 = 8시간
+// 소속(dept)에 따른 1일 시간 — 소속에 '종사자'가 들어 있으면 8시간, 그 외(근로인)는 6시간
+const hoursPerDay = (dept) => ((dept || "").includes("종사자") ? STAFF_HOURS_PER_DAY : HOURS_PER_DAY);
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 
@@ -64,7 +67,21 @@ function addMonths(d, m) {
   return r;
 }
 
-function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []) {
+// 시작일~종료일 사이 날짜 목록 (YYYY-MM-DD). skipWeekend가 true면 토·일 제외
+function expandDates(startStr, endStr, skipWeekend) {
+  const out = [];
+  const d = new Date(startStr + "T00:00:00");
+  const end = new Date(endStr + "T00:00:00");
+  if (isNaN(d) || isNaN(end)) return out;
+  while (d <= end && out.length < 400) {
+    const dow = d.getDay();
+    if (!(skipWeekend && (dow === 0 || dow === 6))) out.push(toISO(d));
+    d.setDate(d.getDate() + 1);
+  }
+  return out;
+}
+
+function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = [], hpd = HOURS_PER_DAY) {
   const hire = new Date(hireDateStr + "T00:00:00");
   const hireYear = hire.getFullYear();
   if (year < hireYear || hire > asOf) return { accrued: 0, carry: 0, basis: "입사 전" };
@@ -84,9 +101,9 @@ function calcAccrued(hireDateStr, year, asOf, prevYearUsedHours = 0, missed = []
   let carry = 0;
   if (year === hireYear + 1) {
     const earnedDays = monthlyEarned(tenure(hire, new Date(hireYear, 11, 31)).totalMonths, missed);
-    carry = Math.max(0, earnedDays * HOURS_PER_DAY - prevYearUsedHours) / HOURS_PER_DAY;
+    carry = Math.max(0, earnedDays * hpd - prevYearUsedHours) / hpd;
   }
-  const carryNote = carry > 0 ? ` + 지난해 월차 이월 ${fmtDays(carry)}` : "";
+  const carryNote = carry > 0 ? ` + 지난해 월차 이월 ${fmtDays(carry, hpd)}` : "";
 
   const jan1 = new Date(year, 0, 1);
   const { years: yearsAtJan1 } = tenure(hire, jan1);
@@ -124,9 +141,9 @@ function logsInYear(list, year) {
 }
 
 // 기록 1건의 사용 시간. 예전 버전에서 만든 '일' 단위 기록(days)도 1일=6시간으로 환산해 인식
-function logHours(l) {
+function logHours(l, hpd = HOURS_PER_DAY) {
   if (l.hours !== undefined) return Number(l.hours) || 0;
-  return (Number(l.days) || 0) * HOURS_PER_DAY;
+  return (Number(l.days) || 0) * hpd;
 }
 
 // 휴가 종류
@@ -141,18 +158,18 @@ const LEAVE_TYPES = {
   official: { label: "공가", hint: "연차를 차감하지 않고 공제도 없어요. 출근으로 처리해요." },
 };
 const logType = (l) => (l && LEAVE_TYPES[l.type] ? l.type : "annual");
-const sumByType = (list, type) =>
-  (list || []).filter((l) => logType(l) === type).reduce((s, l) => s + logHours(l), 0);
+const sumByType = (list, type, hpd = HOURS_PER_DAY) =>
+  (list || []).filter((l) => logType(l) === type).reduce((s, l) => s + logHours(l, hpd), 0);
 
 // 연차 사용 시간 합계(시간 단위) — 병가·공가는 포함하지 않음
-function usedHours(logs) {
-  return logs.filter((l) => logType(l) === "annual").reduce((sum, l) => sum + logHours(l), 0);
+function usedHours(logs, hpd = HOURS_PER_DAY) {
+  return logs.filter((l) => logType(l) === "annual").reduce((sum, l) => sum + logHours(l, hpd), 0);
 }
 
 // "N일 M시간" 형태로 표시 (6시간 = 1일)
-function fmtDH(hours) {
-  const d = Math.floor(hours / HOURS_PER_DAY);
-  const h = hours % HOURS_PER_DAY;
+function fmtDH(hours, hpd = HOURS_PER_DAY) {
+  const d = Math.floor(hours / hpd);
+  const h = hours % hpd;
   if (d === 0 && h === 0) return "0시간";
   if (d === 0) return `${h}시간`;
   if (h === 0) return `${d}일`;
@@ -160,9 +177,9 @@ function fmtDH(hours) {
 }
 
 // 일수(소수 가능)를 "N일 M시간"으로 표시 — 이월 월차처럼 시간 단위가 섞인 경우용
-function fmtDays(d) {
+function fmtDays(d, hpd = HOURS_PER_DAY) {
   if (Number.isInteger(d)) return `${d}일`;
-  return fmtDH(Math.round(d * HOURS_PER_DAY));
+  return fmtDH(Math.round(d * hpd), hpd);
 }
 
 // 연차 초과분(= 결근) 계산.
@@ -170,11 +187,11 @@ function fmtDays(d) {
 //  - 공제는 누적 결근 시간을 6시간(1일) 단위로 끊어서, 월별로 새로 채워진 일수만큼만 공제
 //  - 6시간이 안 되는 나머지는 다음 달로 이월되어 1일이 채워지는 달에 공제
 // month: "YYYY-MM" (공제를 보려는 달)
-function calcAbsence(logs, accruedDays, month) {
-  const limitH = Math.round(accruedDays * HOURS_PER_DAY);
+function calcAbsence(logs, accruedDays, month, hpd = HOURS_PER_DAY) {
+  const limitH = Math.round(accruedDays * hpd);
   const sorted = logs
     .filter((l) => logType(l) === "annual")
-    .map((l, i) => ({ date: l.date || "", h: logHours(l), i }))
+    .map((l, i) => ({ date: l.date || "", h: logHours(l, hpd), i }))
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.i - b.i));
 
   let cum = 0;
@@ -194,7 +211,7 @@ function calcAbsence(logs, accruedDays, month) {
   let unpaidTotal = 0;
   logs.forEach((l) => {
     if (logType(l) !== "unpaidSick") return;
-    const h = logHours(l);
+    const h = logHours(l, hpd);
     const ym = (l.date || "").slice(0, 7);
     excessByMonth[ym] = (excessByMonth[ym] || 0) + h;
     unpaidTotal += h;
@@ -207,9 +224,9 @@ function calcAbsence(logs, accruedDays, month) {
     else if (ym === month) monthExcess = excessByMonth[ym];
   });
   const cumThrough = cumBefore + monthExcess;
-  const deductDays = Math.floor(cumThrough / HOURS_PER_DAY) - Math.floor(cumBefore / HOURS_PER_DAY);
-  const carryIn = cumBefore % HOURS_PER_DAY; // 지난달에서 넘어온 시간
-  const carryOut = cumThrough % HOURS_PER_DAY; // 다음 달로 넘어갈 시간
+  const deductDays = Math.floor(cumThrough / hpd) - Math.floor(cumBefore / hpd);
+  const carryIn = cumBefore % hpd; // 지난달에서 넘어온 시간
+  const carryOut = cumThrough % hpd; // 다음 달로 넘어갈 시간
   const totalExcess = Math.max(0, cum - limitH) + unpaidTotal; // 전체 기간 누적 결근 시간 (연차 초과 + 무급병가)
   return { monthExcess, cumBefore, cumThrough, deductDays, carryIn, carryOut, totalExcess };
 }
@@ -218,7 +235,7 @@ function calcAbsence(logs, accruedDays, month) {
 //  - 결근일수 = 전년도 연차 초과분(결근) 시간을 1일(6시간) 단위로 환산 (연차를 쓴 날은 출근으로 봄)
 //  - 입사 연도에 근무를 시작한 경우 근무 기간만큼 소정근로일수를 비례해서 줄임
 //  - 앱에 기록된 연차 사용/초과분만 쓰는 추정치 (다른 무급 결근·휴직은 반영되지 않음)
-function calcAttendance(hireDateStr, prevYear, prevLogs, prevAccrued, scheduledDays) {
+function calcAttendance(hireDateStr, prevYear, prevLogs, prevAccrued, scheduledDays, hpd = HOURS_PER_DAY) {
   const hire = new Date(hireDateStr + "T00:00:00");
   if (hire.getFullYear() > prevYear) return null;
   let sched = scheduledDays;
@@ -227,8 +244,8 @@ function calcAttendance(hireDateStr, prevYear, prevLogs, prevAccrued, scheduledD
     sched = Math.round((scheduledDays * days) / 365);
   }
   if (!(sched > 0)) return null;
-  const absentHours = calcAbsence(prevLogs, prevAccrued, `${prevYear}-12`).totalExcess;
-  const absentDays = absentHours / HOURS_PER_DAY;
+  const absentHours = calcAbsence(prevLogs, prevAccrued, `${prevYear}-12`, hpd).totalExcess;
+  const absentDays = absentHours / hpd;
   const rate = Math.max(0, (sched - absentDays) / sched);
   return { rate, absentDays, sched, prevYear, below: rate < 0.8 };
 }
@@ -248,7 +265,7 @@ function tableDaysFor(n) {
 //  - 지난 연도분은 연말에 소멸한 것으로 보고 비교하지 않음
 //  - 차이 = 입사일 기준 − 앱 부여. 양수면 앱이 덜 준 연차(부족), 0 이하면 부족 없음
 //  ※ 근속 1년이 지난 뒤 그해 12월 31일 전에 퇴사하면, 입사일 기준 1주년 연차(15일)와 앱이 준 비례연차의 차이만큼 부족이 생김
-function calcSettlement(hireDateStr, leaveDateStr, logs, missed = []) {
+function calcSettlement(hireDateStr, leaveDateStr, logs, missed = [], hpd = HOURS_PER_DAY) {
   const hire = new Date(hireDateStr + "T00:00:00");
   const leave = new Date(leaveDateStr + "T00:00:00");
   if (isNaN(hire) || isNaN(leave) || leave < hire) return null;
@@ -269,20 +286,20 @@ function calcSettlement(hireDateStr, leaveDateStr, logs, missed = []) {
   const annivTotal = monthly + anniv.reduce((s, a) => s + a.days, 0);
 
   // 앱 부여 — 퇴사 연도분 (이월 월차는 지난해 발생분이라 제외)
-  const rApp = calcAccrued(hireDateStr, leaveYear, leave, 0, missed);
+  const rApp = calcAccrued(hireDateStr, leaveYear, leave, 0, missed, hpd);
   const appYears = [{ year: leaveYear, days: Math.round((rApp.accrued - rApp.carry) * 100) / 100 }];
   const appTotal = appYears[0].days;
   const diff = Math.round((annivTotal - appTotal) * 100) / 100;
 
   // 퇴사 연도 현재 잔여 (앱 기준)
-  const prevUsed = usedHours(logsInYear(logs, leaveYear - 1));
-  const cur = calcAccrued(hireDateStr, leaveYear, leave, prevUsed, missed);
+  const prevUsed = usedHours(logsInYear(logs, leaveYear - 1), hpd);
+  const cur = calcAccrued(hireDateStr, leaveYear, leave, prevUsed, missed, hpd);
   const curLogs = logsInYear(logs, leaveYear).filter((l) => (l.date || "") <= leaveDateStr);
-  const usedDays = usedHours(curLogs) / HOURS_PER_DAY;
+  const usedDays = usedHours(curLogs, hpd) / hpd;
   const remaining = Math.max(cur.accrued - usedDays, 0);
 
   // 퇴사 달까지 6시간(1일)이 안 채워져 공제되지 않고 남은 결근 시간
-  const abs = calcAbsence(logsInYear(logs, leaveYear), cur.accrued, leaveDateStr.slice(0, 7));
+  const abs = calcAbsence(logsInYear(logs, leaveYear), cur.accrued, leaveDateStr.slice(0, 7), hpd);
 
   return {
     monthly, anniv, annivTotal, appYears, appTotal,
@@ -411,13 +428,14 @@ export default function LeaveLedger() {
     const scheduledDays = Number(settings.scheduledDays) > 0 ? Number(settings.scheduledDays) : DEFAULT_SETTINGS.scheduledDays;
     const accruedFor = (w, y) => {
       const asOfY = y >= today.getFullYear() ? today : new Date(y, 11, 31);
-      const prevUsed = usedHours(logsInYear(logs?.[w.id], y - 1));
-      return calcAccrued(w.hireDate, y, asOfY, prevUsed, w.missedMonths);
+      const prevUsed = usedHours(logsInYear(logs?.[w.id], y - 1), hoursPerDay(w.dept));
+      return calcAccrued(w.hireDate, y, asOfY, prevUsed, w.missedMonths, hoursPerDay(w.dept));
     };
     return workers.map((w) => {
       const { accrued, basis } = accruedFor(w, year);
-      const usedH = usedHours(logsInYear(logs?.[w.id], year));
-      const used = usedH / HOURS_PER_DAY;
+      const hpd = hoursPerDay(w.dept);
+      const usedH = usedHours(logsInYear(logs?.[w.id], year), hpd);
+      const used = usedH / hpd;
       const remaining = Math.max(accrued - used, 0);
       const usageRate = accrued > 0 ? used / accrued : 0;
       const monthsLeftInYear = 12 - (today.getMonth() + 1);
@@ -425,9 +443,9 @@ export default function LeaveLedger() {
       const { years: tenureYears } = tenure(new Date(w.hireDate + "T00:00:00"), today);
       const status = tenureYears < 1 ? "1년 미만 근로인" : "근로인";
       const att = calcAttendance(
-        w.hireDate, year - 1, logsInYear(logs?.[w.id], year - 1), accruedFor(w, year - 1).accrued, scheduledDays
+        w.hireDate, year - 1, logsInYear(logs?.[w.id], year - 1), accruedFor(w, year - 1).accrued, scheduledDays, hpd
       );
-      return { ...w, accrued, basis, used, usedHours: usedH, remaining, usageRate, atRisk, status, att };
+      return { ...w, hpd, accrued, basis, used, usedHours: usedH, remaining, usageRate, atRisk, status, att };
     });
   }, [workers, logs, today, year, settings]);
 
@@ -485,7 +503,7 @@ export default function LeaveLedger() {
   const absenceRows = useMemo(
     () =>
       filteredRows
-        .map((r) => ({ ...r, abs: calcAbsence(logsInYear(logs?.[r.id], year), r.accrued, absMonth) }))
+        .map((r) => ({ ...r, abs: calcAbsence(logsInYear(logs?.[r.id], year), r.accrued, absMonth, r.hpd) }))
         .filter((r) => r.abs.cumThrough > 0 || r.abs.monthExcess > 0),
     [filteredRows, logs, absMonth, year]
   );
@@ -500,7 +518,7 @@ export default function LeaveLedger() {
 
   const selected = rows.find((r) => r.id === selectedId) || null;
   const selectedAbs = selected
-    ? calcAbsence(logsInYear(logs?.[selected.id], year), selected.accrued, absMonth)
+    ? calcAbsence(logsInYear(logs?.[selected.id], year), selected.accrued, absMonth, selected.hpd)
     : null;
   const selectedYearLogs = selected ? logsInYear(logs?.[selected.id], year) : [];
   // 월차가 발생하는 입사 후 1~11개월차 목록 (입사 연도와 그 다음 해에 보여줌)
@@ -522,11 +540,11 @@ export default function LeaveLedger() {
   })();
   const settlement =
     selected && showSettle && settleDate
-      ? calcSettlement(selected.hireDate, settleDate, logs?.[selected.id], selected.missedMonths)
+      ? calcSettlement(selected.hireDate, settleDate, logs?.[selected.id], selected.missedMonths, selected.hpd)
       : null;
   const selectedOther = selected
     ? ["paidSick", "unpaidSick", "official"]
-        .map((k) => ({ k, h: sumByType(selectedYearLogs, k) }))
+        .map((k) => ({ k, h: sumByType(selectedYearLogs, k, selected.hpd) }))
         .filter((x) => x.h > 0)
     : [];
 
@@ -565,7 +583,8 @@ export default function LeaveLedger() {
 
   const addLog = (workerId, entry) => {
     const nextLogs = { ...(logs || {}) };
-    nextLogs[workerId] = [...(nextLogs[workerId] || []), { id: uid(), ...entry }];
+    const entries = Array.isArray(entry) ? entry : [entry];
+    nextLogs[workerId] = [...(nextLogs[workerId] || []), ...entries.map((e) => ({ id: uid(), ...e }))];
     setLogs(nextLogs);
     setShowAddLog(false);
   };
@@ -827,7 +846,7 @@ export default function LeaveLedger() {
               </div>
               <div style={styles.rowNums}>
                 <div style={styles.rowRemaining}>{r.remaining.toFixed(1)}<span style={styles.rowUnit}>일 잔여</span></div>
-                <div style={styles.rowSub}>{r.usedHours}시간 사용 · {fmtDays(r.accrued)} 부여</div>
+                <div style={styles.rowSub}>{r.usedHours}시간 사용 · {fmtDays(r.accrued, r.hpd)} 부여</div>
               </div>
               <ChevronRight size={16} color="#8A968F" style={{ flexShrink: 0 }} />
             </div>
@@ -870,11 +889,11 @@ export default function LeaveLedger() {
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={styles.rowName}>{r.name} <span style={styles.rowDept}>{r.dept}</span></div>
                 <div style={styles.absDetail}>
-                  이번 달 결근 {fmtDH(r.abs.monthExcess)}
+                  이번 달 결근 {fmtDH(r.abs.monthExcess, r.hpd)}
                   {r.abs.carryIn > 0 && ` · 전월 이월 ${r.abs.carryIn}시간`}
                 </div>
                 <div style={styles.absDetail}>
-                  누적 {fmtDH(r.abs.cumThrough)}
+                  누적 {fmtDH(r.abs.cumThrough, r.hpd)}
                   {r.abs.carryOut > 0 && ` · 다음 달 이월 ${r.abs.carryOut}시간`}
                 </div>
               </div>
@@ -890,8 +909,8 @@ export default function LeaveLedger() {
           )}
         </div>
         <div style={{ ...styles.footNote, padding: "10px 2px 4px" }}>
-          부여 연차를 모두 쓴 뒤의 사용 시간을 결근으로 보고, 누적 {HOURS_PER_DAY}시간(1일)이 채워질 때마다 1일씩 공제합니다.
-          {HOURS_PER_DAY}시간이 안 되는 시간은 다음 달로 이월돼요. 회계연도(1.1~12.31)마다 새로 계산하고 연말 이월은 없어요. 무급병가도 같은 방식으로 공제하고, 유급병가·공가는 연차 차감과 공제 없이 출근으로 처리해요.
+          부여 연차를 모두 쓴 뒤의 사용 시간을 결근으로 보고, 누적 1일 분량(근로인 {HOURS_PER_DAY}시간, 소속이 '종사자'면 {STAFF_HOURS_PER_DAY}시간)이 채워질 때마다 1일씩 공제합니다.
+          1일이 안 되는 시간은 다음 달로 이월돼요. 회계연도(1.1~12.31)마다 새로 계산하고 연말 이월은 없어요. 무급병가도 같은 방식으로 공제하고, 유급병가·공가는 연차 차감과 공제 없이 출근으로 처리해요.
         </div>
       </section>
 
@@ -952,11 +971,11 @@ export default function LeaveLedger() {
               )}
 
               <div style={styles.detailStatRow}>
-                <DetailStat label="부여" value={fmtDays(selected.accrued)} />
+                <DetailStat label="부여" value={fmtDays(selected.accrued, selected.hpd)} />
                 <DetailStat label="사용" value={`${selected.usedHours}시간`} />
                 <DetailStat label="잔여" value={`${selected.remaining.toFixed(2)}일`} strong />
               </div>
-              <div style={styles.basisLine}>{selected.basis} · {HOURS_PER_DAY}시간 = 1일로 환산</div>
+              <div style={styles.basisLine}>{selected.basis} · {selected.hpd}시간 = 1일로 환산</div>
 
               <PassbookBar used={selected.used} accrued={selected.accrued} big />
 
@@ -998,15 +1017,15 @@ export default function LeaveLedger() {
               {selectedOther.length > 0 && (
                 <div style={styles.attBox}>
                   <div style={{ fontWeight: 600, marginBottom: 2 }}>병가·공가 사용 ({year}년)</div>
-                  <div>{selectedOther.map((x) => `${LEAVE_TYPES[x.k].label} ${fmtDH(x.h)}`).join(" · ")}</div>
+                  <div>{selectedOther.map((x) => `${LEAVE_TYPES[x.k].label} ${fmtDH(x.h, selected.hpd)}`).join(" · ")}</div>
                 </div>
               )}
 
               {selectedAbs && selectedAbs.totalExcess > 0 && (
                 <div style={styles.absBox}>
-                  <div style={{ fontWeight: 600, marginBottom: 2 }}>연차 초과·무급병가(결근) 누적 {fmtDH(selectedAbs.totalExcess)}</div>
+                  <div style={{ fontWeight: 600, marginBottom: 2 }}>연차 초과·무급병가(결근) 누적 {fmtDH(selectedAbs.totalExcess, selected.hpd)}</div>
                   <div>
-                    전체 공제 {Math.floor(selectedAbs.totalExcess / HOURS_PER_DAY)}일 · 이월 {selectedAbs.totalExcess % HOURS_PER_DAY}시간
+                    전체 공제 {Math.floor(selectedAbs.totalExcess / selected.hpd)}일 · 이월 {selectedAbs.totalExcess % selected.hpd}시간
                   </div>
                 </div>
               )}
@@ -1060,19 +1079,19 @@ export default function LeaveLedger() {
                       {settlement.appYears.map((a) => (
                         <div key={a.year} style={styles.settleLine}>
                           <span>{a.year}년</span>
-                          <span>{fmtDays(a.days)}</span>
+                          <span>{fmtDays(a.days, selected.hpd)}</span>
                         </div>
                       ))}
                       <div style={styles.settleSum}>
                         <span>합계 (지난해 이월 월차 제외)</span>
-                        <span>{fmtDays(settlement.appTotal)}</span>
+                        <span>{fmtDays(settlement.appTotal, selected.hpd)}</span>
                       </div>
 
                       <div style={settlement.shortfall > 0 ? styles.absBox : styles.attBox}>
                         {settlement.shortfall > 0 ? (
                           <>
                             <div style={{ fontWeight: 600 }}>
-                              입사일 기준보다 {fmtDays(settlement.shortfall)} 부족해요
+                              입사일 기준보다 {fmtDays(settlement.shortfall, selected.hpd)} 부족해요
                             </div>
                             <div>
                               근속 1년이 지난 뒤 그해 12월 31일 전에 퇴사해서, 입사일 기준 연차는 이미 생겼지만 앱은 아직 비례연차만 부여한 상태예요.
@@ -1083,7 +1102,7 @@ export default function LeaveLedger() {
                             <div style={{ fontWeight: 600 }}>부족한 연차가 없어요</div>
                             <div>
                               앱이 부여한 연차가 입사일 기준과 같거나 더 많아요
-                              {settlement.surplus > 0 ? ` (앱이 ${fmtDays(settlement.surplus)} 더 부여).` : "."}
+                              {settlement.surplus > 0 ? ` (앱이 ${fmtDays(settlement.surplus, selected.hpd)} 더 부여).` : "."}
                             </div>
                           </>
                         )}
@@ -1091,17 +1110,17 @@ export default function LeaveLedger() {
 
                       <div style={styles.settleHead}>{settlement.leaveYear}년 잔여 (퇴사일 기준)</div>
                       <div style={styles.settleLine}>
-                        <span>앱 기준 잔여 (사용 {fmtDays(settlement.usedDays)})</span>
-                        <span>{fmtDays(settlement.remaining)}</span>
+                        <span>앱 기준 잔여 (사용 {fmtDays(settlement.usedDays, selected.hpd)})</span>
+                        <span>{fmtDays(settlement.remaining, selected.hpd)}</span>
                       </div>
                       <div style={styles.settleLine}>
                         <span>부족분 더하면 (입사일 기준 잔여)</span>
-                        <span style={{ fontWeight: 700 }}>{fmtDays(settlement.remaining + settlement.shortfall)}</span>
+                        <span style={{ fontWeight: 700 }}>{fmtDays(settlement.remaining + settlement.shortfall, selected.hpd)}</span>
                       </div>
 
                       {settlement.carryAbsenceHours > 0 && (
                         <div style={{ ...styles.attBox, marginTop: 10 }}>
-                          결근 공제에서 6시간(1일)이 안 채워져 이월된 {settlement.carryAbsenceHours}시간이 남아 있어요. 마지막 급여 정산 때 어떻게 처리할지 확인하세요.
+                          결근 공제에서 1일 분량이 안 채워져 이월된 {settlement.carryAbsenceHours}시간이 남아 있어요. 마지막 급여 정산 때 어떻게 처리할지 확인하세요.
                         </div>
                       )}
 
@@ -1131,7 +1150,7 @@ export default function LeaveLedger() {
                       </div>
                       {l.note && <div style={styles.logNote}>{l.note}</div>}
                     </div>
-                    <div style={styles.logDays}>{l.hours ?? (l.days || 0) * HOURS_PER_DAY}시간</div>
+                    <div style={styles.logDays}>{l.hours ?? (l.days || 0) * selected.hpd}시간</div>
                     <button style={styles.iconBtnGhost} onClick={() => removeLog(selected.id, l.id)} aria-label="삭제">
                       <X size={14} />
                     </button>
@@ -1161,6 +1180,7 @@ export default function LeaveLedger() {
         <Modal onClose={() => setShowAddLog(false)}>
           <div style={styles.modalTitle}>{selected.name} · 연차 사용 등록</div>
           <AddLogForm
+            hpd={selected.hpd}
             onSubmit={(entry) => addLog(selected.id, entry)}
             onCancel={() => setShowAddLog(false)}
           />
@@ -1269,7 +1289,7 @@ function AddWorkerForm({ onSubmit, onCancel, initial, submitLabel }) {
       <Field label="이름">
         <input style={styles.input} value={name} onChange={(e) => setName(e.target.value)} placeholder="예: 김O훈" />
       </Field>
-      <Field label="소속 (자유롭게 입력 — 팀명, 근로 형태 등 무엇이든 가능)">
+      <Field label="소속 (자유롭게 입력 — 팀명 등. 소속에 '종사자'가 들어가면 1일 8시간, 그 외는 6시간)">
         <input style={styles.input} value={dept} onChange={(e) => setDept(e.target.value)} placeholder="예: 조립1팀" />
       </Field>
       <Field label="입사일">
@@ -1283,14 +1303,26 @@ function AddWorkerForm({ onSubmit, onCancel, initial, submitLabel }) {
   );
 }
 
-function AddLogForm({ onSubmit, onCancel }) {
+function AddLogForm({ onSubmit, onCancel, hpd = HOURS_PER_DAY }) {
   const [date, setDate] = useState(toISO(new Date()));
-  const [hours, setHours] = useState(HOURS_PER_DAY);
+  const [endDate, setEndDate] = useState("");
+  const [skipWeekend, setSkipWeekend] = useState(true);
+  const [hours, setHours] = useState(hpd);
   const [note, setNote] = useState("");
   const [type, setType] = useState("annual");
 
+  const isRange = !!endDate && endDate > date;
+  const rangeDates = isRange ? expandDates(date, endDate, skipWeekend) : [];
+  const endBeforeStart = !!endDate && endDate < date;
+
   const submit = () => {
-    if (!date || !hours) return;
+    if (!date || endBeforeStart) return;
+    if (isRange) {
+      if (rangeDates.length === 0) return;
+      onSubmit(rangeDates.map((d) => ({ date: d, hours: hpd, type, note: note.trim() })));
+      return;
+    }
+    if (!hours) return;
     onSubmit({ date, hours: Math.round(Number(hours)), type, note: note.trim() });
   };
 
@@ -1306,19 +1338,40 @@ function AddLogForm({ onSubmit, onCancel }) {
           {LEAVE_TYPES[type].hint}
         </div>
       </Field>
-      <Field label="사용일">
+      <Field label="사용일 (시작일)">
         <input type="date" style={styles.input} value={date} onChange={(e) => setDate(e.target.value)} />
       </Field>
-      <Field label={`시간 (1시간 단위, ${HOURS_PER_DAY}시간 = 1일)`}>
-        <input
-          type="number"
-          min="1"
-          step="1"
-          style={styles.input}
-          value={hours}
-          onChange={(e) => setHours(e.target.value)}
-        />
+      <Field label="종료일 (며칠 이어서 쓸 때만 입력)">
+        <input type="date" style={styles.input} value={endDate} min={date} onChange={(e) => setEndDate(e.target.value)} />
       </Field>
+      {endBeforeStart && (
+        <div style={{ fontSize: 12, color: "var(--rust)", marginBottom: 8 }}>종료일은 시작일보다 늦어야 해요.</div>
+      )}
+      {isRange ? (
+        <>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, marginBottom: 8 }}>
+            <input type="checkbox" checked={skipWeekend} onChange={(e) => setSkipWeekend(e.target.checked)} />
+            토·일 제외 (공휴일은 자동으로 빼지 않아요)
+          </label>
+          <div style={styles.attBox}>
+            <div style={{ fontWeight: 600 }}>
+              {rangeDates.length}일 × {hpd}시간 = {rangeDates.length * hpd}시간
+            </div>
+            <div style={{ fontSize: 11.5 }}>날짜별로 하루씩 나뉘어 등록돼요. 잘못 들어간 날은 사용 내역에서 하나씩 지울 수 있어요.</div>
+          </div>
+        </>
+      ) : (
+        <Field label={`시간 (1시간 단위, ${hpd}시간 = 1일)`}>
+          <input
+            type="number"
+            min="1"
+            step="1"
+            style={styles.input}
+            value={hours}
+            onChange={(e) => setHours(e.target.value)}
+          />
+        </Field>
+      )}
       <Field label="메모 (선택)">
         <input style={styles.input} value={note} onChange={(e) => setNote(e.target.value)} placeholder="예: 병원 진료" />
       </Field>
