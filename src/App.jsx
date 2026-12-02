@@ -543,6 +543,28 @@ export default function LeaveLedger() {
     selected && showSettle && settleDate
       ? calcSettlement(selected.hireDate, settleDate, logs?.[selected.id], selected.missedMonths, selected.hpd)
       : null;
+  // 사용 기록마다 "그 기록을 사용한 직후(그 시점) 남은 연차" — 날짜순으로 누적해서 계산
+  const logBalance = (() => {
+    if (!selected) return {};
+    const hpd = selected.hpd;
+    const prevUsed = usedHours(logsInYear(logs?.[selected.id], year - 1), hpd);
+    const sorted = selectedYearLogs
+      .map((l, i) => ({ l, i }))
+      .filter((x) => logType(x.l) === "annual")
+      .sort((a, b) => (a.l.date < b.l.date ? -1 : a.l.date > b.l.date ? 1 : a.i - b.i));
+    let cum = 0;
+    const out = {};
+    sorted.forEach(({ l }) => {
+      cum += logHours(l, hpd);
+      const asOf = new Date((l.date || "") + "T00:00:00");
+      const acc = isNaN(asOf)
+        ? selected.accrued
+        : calcAccrued(selected.hireDate, year, asOf, prevUsed, selected.missedMonths, hpd).accrued;
+      const limitH = Math.round(acc * hpd);
+      out[l.id] = { left: Math.max(limitH - cum, 0), over: Math.max(cum - limitH, 0) };
+    });
+    return out;
+  })();
   const selectedOther = selected
     ? ["paidSick", "unpaidSick", "official"]
         .map((k) => ({ k, h: sumByType(selectedYearLogs, k, selected.hpd) }))
@@ -1152,6 +1174,13 @@ export default function LeaveLedger() {
                         {logType(l) !== "annual" && <span style={styles.typeTag}>{LEAVE_TYPES[logType(l)].label}</span>}
                       </div>
                       {l.note && <div style={styles.logNote}>{l.note}</div>}
+                      {logBalance[l.id] && (
+                        <div style={logBalance[l.id].over > 0 ? styles.logBalOver : styles.logBal}>
+                          {logBalance[l.id].over > 0
+                            ? `이 시점 잔여 0 · 초과 ${fmtDH(logBalance[l.id].over, selected.hpd)} (결근 처리)`
+                            : `이 시점 잔여 ${fmtDH(logBalance[l.id].left, selected.hpd)}`}
+                        </div>
+                      )}
                     </div>
                     <div style={styles.logDays}>{l.hours ?? (l.days || 0) * selected.hpd}시간</div>
                     <button style={styles.iconBtnGhost} onClick={() => removeLog(selected.id, l.id)} aria-label="삭제">
@@ -1645,6 +1674,8 @@ const styles = {
     padding: "9px 0", borderBottom: "1px solid var(--line)",
   },
   logDate: { fontFamily: "var(--font-mono)", fontSize: 12.5 },
+  logBal: { fontSize: 11, color: "var(--jade)", marginTop: 1, fontWeight: 600 },
+  logBalOver: { fontSize: 11, color: "var(--rust)", marginTop: 1, fontWeight: 600 },
   logNote: { fontSize: 11, color: "var(--ink-soft)", marginTop: 1 },
   logDays: { fontFamily: "var(--font-mono)", fontSize: 13, fontWeight: 600, color: "var(--rust)" },
   iconBtnGhost: {
