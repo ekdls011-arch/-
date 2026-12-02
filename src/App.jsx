@@ -436,7 +436,8 @@ export default function LeaveLedger() {
       const hpd = hoursPerDay(w.dept);
       const usedH = usedHours(logsInYear(logs?.[w.id], year), hpd);
       const used = usedH / hpd;
-      const remaining = Math.max(accrued - used, 0);
+      const remainingHours = Math.max(Math.round(accrued * hpd) - usedH, 0); // 잔여를 시간 단위로 (소수 일수 오차 방지)
+      const remaining = remainingHours / hpd;
       const usageRate = accrued > 0 ? used / accrued : 0;
       const monthsLeftInYear = 12 - (today.getMonth() + 1);
       const atRisk = year === today.getFullYear() && accrued > 0 && usageRate < 0.3 && monthsLeftInYear <= 3;
@@ -445,7 +446,7 @@ export default function LeaveLedger() {
       const att = calcAttendance(
         w.hireDate, year - 1, logsInYear(logs?.[w.id], year - 1), accruedFor(w, year - 1).accrued, scheduledDays, hpd
       );
-      return { ...w, hpd, accrued, basis, used, usedHours: usedH, remaining, usageRate, atRisk, status, att };
+      return { ...w, hpd, accrued, basis, used, usedHours: usedH, remaining, remainingHours, usageRate, atRisk, status, att };
     });
   }, [workers, logs, today, year, settings]);
 
@@ -643,13 +644,15 @@ export default function LeaveLedger() {
       "무급병가(시간)": sumByType(logsInYear(logs?.[r.id], year), "unpaidSick"),
       "공가(시간)": sumByType(logsInYear(logs?.[r.id], year), "official"),
       잔여일수: Number(r.remaining.toFixed(2)),
+      "잔여(일·시간)": fmtDH(r.remainingHours, r.hpd),
+      "잔여(시간)": r.remainingHours,
       소진율: `${Math.round(r.usageRate * 100)}%`,
       전년도출근율: r.att ? `${(r.att.rate * 100).toFixed(1)}%` : "-",
       "출근율 80% 미만": r.att ? (r.att.below ? "예" : "아니오") : "-",
       비고: r.basis,
     }));
     const ws = XLSX.utils.json_to_sheet(data);
-    ws["!cols"] = [{ wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 8 }, { wch: 8 }, { wch: 12 }, { wch: 14 }, { wch: 40 }];
+    ws["!cols"] = [{ wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 8 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 8 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 12 }, { wch: 14 }, { wch: 40 }];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "연차현황");
     const filename = `연차현황_${year}년_${selectedDept}_${toISO(today)}.xlsx`;
@@ -845,7 +848,7 @@ export default function LeaveLedger() {
                 <PassbookBar used={r.used} accrued={r.accrued} />
               </div>
               <div style={styles.rowNums}>
-                <div style={styles.rowRemaining}>{r.remaining.toFixed(1)}<span style={styles.rowUnit}>일 잔여</span></div>
+                <div style={styles.rowRemaining}>{fmtDH(r.remainingHours, r.hpd)}<span style={styles.rowUnit}> 잔여</span></div>
                 <div style={styles.rowSub}>{r.usedHours}시간 사용 · {fmtDays(r.accrued, r.hpd)} 부여</div>
               </div>
               <ChevronRight size={16} color="#8A968F" style={{ flexShrink: 0 }} />
@@ -973,7 +976,7 @@ export default function LeaveLedger() {
               <div style={styles.detailStatRow}>
                 <DetailStat label="부여" value={fmtDays(selected.accrued, selected.hpd)} />
                 <DetailStat label="사용" value={`${selected.usedHours}시간`} />
-                <DetailStat label="잔여" value={`${selected.remaining.toFixed(2)}일`} strong />
+                <DetailStat label="잔여" value={fmtDH(selected.remainingHours, selected.hpd)} strong />
               </div>
               <div style={styles.basisLine}>{selected.basis} · {selected.hpd}시간 = 1일로 환산</div>
 
